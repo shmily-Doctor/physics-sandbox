@@ -1,3 +1,12 @@
+---
+title: Physics Sandbox
+emoji: ⏳
+colorFrom: indigo
+colorTo: blue
+sdk: docker
+app_port: 7860
+---
+
 # 物理沙盒（Physics Sandbox）
 
 实时多人协作的落沙物理沙盒应用，基于 Express + WebSocket（`ws`）构建。
