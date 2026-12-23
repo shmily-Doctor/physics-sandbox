@@ -85,8 +85,33 @@
   let brushRadius = Number(brushSizeInput.value) || 4;
   let paused = false;
   let currentRoom = sanitizeRoom(new URLSearchParams(location.search).get('room') || 'lobby');
-  let myId = null;
-  let myColor = '#4f9cf9';
+
+  const RELAY_COLORS = [
+    '#ff6b6b', '#4ecdc4', '#ffe66d', '#54a0ff',
+    '#ff9ff3', '#1dd1a1', '#feca57', '#a29bfe',
+    '#00d2d3', '#ff9f43',
+  ];
+  const RELAY_BROKER_URL = 'wss://broker.emqx.io:8084/mqtt';
+  const RELAY_TOPIC_PREFIX = 'shmily-physics-sandbox/v1/room/';
+
+  function generateLocalId() {
+    return Math.random().toString(36).slice(2, 8);
+  }
+
+  function pickRandomColor() {
+    return RELAY_COLORS[(Math.random() * RELAY_COLORS.length) | 0];
+  }
+
+  function shouldForceRelay() {
+    return (
+      location.hostname.endsWith('github.io') ||
+      location.protocol === 'file:' ||
+      new URLSearchParams(location.search).get('mode') === 'relay'
+    );
+  }
+
+  let myId = generateLocalId();
+  let myColor = pickRandomColor();
   let frameTick = 0;
 
   // Pointer state
@@ -99,11 +124,21 @@
   // Remote cursors: id -> { color, x, y, updatedAt }
   const remoteCursors = new Map();
 
-  // WebSocket state
+  // Transport state ('ws' or 'relay')
+  let transportMode = shouldForceRelay() ? 'relay' : 'ws';
   let ws = null;
+  let wsEverConnected = false;
   let reconnectTimer = null;
   let reconnectDelay = 600;
   let manualClose = false;
+
+  // MQTT relay state
+  let mqttClient = null;
+  let relayTopic = null;
+  let relayHelloTimer = null;
+  let relayPruneTimer = null;
+  const relayPeers = new Map(); // id -> { color, lastSeen }
+  const seenSyncTargets = new Map(); // targetId -> timestamp
 
   // Toast helper
   let toastTimer = null;
@@ -827,7 +862,43 @@
     return { x: gx, y: gy };
   }
 
+  function encodeGrid() {
+    return uint8ToBase64(grid);
+  }
+
+  function decodeGrid(b64) {
+    if (typeof b64 !== 'string') return;
+    try {
+      const incoming = base64ToUint8(b64);
+      if (incoming.length === CELL_COUNT) {
+        grid.set(incoming);
+        for (let i = 0; i < CELL_COUNT; i++) {
+          if (grid[i] === FIRE) life[i] = 20 + ((Math.random() * 18) | 0);
+          else if (grid[i] === STEAM) life[i] = 45 + ((Math.random() * 45) | 0);
+          else life[i] = 0;
+        }
+      }
+    } catch (_) {
+      // ignore malformed sync payload
+    }
+  }
+
+  function hasGridContent() {
+    for (let i = 0; i < CELL_COUNT; i++) {
+      if (grid[i] !== EMPTY) return true;
+    }
+    return false;
+  }
+
   function sendJson(obj) {
+    if (transportMode === 'relay') {
+      if (mqttClient && mqttClient.connected && relayTopic) {
+        const payload = Object.assign({}, obj, { id: myId });
+        if (obj.type === 'cursor') payload.color = myColor;
+        mqttClient.publish(relayTopic, JSON.stringify(payload));
+      }
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
     }
@@ -892,21 +963,234 @@
     localPointer = null;
   }
 
-  // WebSocket connection
-  function setConnectionStatus(state) {
+  // Connection status helper
+  function setConnectionStatus(state, customTitle) {
     statusDot.classList.remove('connected', 'disconnected');
     if (state === 'connected') {
       statusDot.classList.add('connected');
-      statusDot.title = '已连接';
+      statusDot.title = customTitle || '已连接';
     } else if (state === 'disconnected') {
       statusDot.classList.add('disconnected');
-      statusDot.title = '连接断开，正在重连...';
+      statusDot.title = customTitle || '连接断开，正在重连...';
     } else {
-      statusDot.title = '正在连接...';
+      statusDot.title = customTitle || '正在连接...';
     }
   }
 
+  function updateRelayOnlineCount() {
+    onlineCountEl.textContent = String(Math.max(1, relayPeers.size));
+  }
+
+  function pruneRelayPeers() {
+    const now = Date.now();
+    relayPeers.set(myId, { color: myColor, lastSeen: now });
+    let changed = false;
+    for (const [id, peer] of relayPeers.entries()) {
+      if (id !== myId && now - peer.lastSeen > 15000) {
+        relayPeers.delete(id);
+        remoteCursors.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) updateRelayOnlineCount();
+  }
+
+  function stopRelayTimers() {
+    if (relayHelloTimer) {
+      clearInterval(relayHelloTimer);
+      relayHelloTimer = null;
+    }
+    if (relayPruneTimer) {
+      clearInterval(relayPruneTimer);
+      relayPruneTimer = null;
+    }
+  }
+
+  function publishRelay(obj) {
+    if (mqttClient && mqttClient.connected && relayTopic) {
+      mqttClient.publish(relayTopic, JSON.stringify(obj));
+    }
+  }
+
+  function joinRelayTopic(room) {
+    const nextTopic = RELAY_TOPIC_PREFIX + room;
+    if (relayTopic && relayTopic !== nextTopic && mqttClient && mqttClient.connected) {
+      publishRelay({ type: 'leave', id: myId });
+      mqttClient.unsubscribe(relayTopic);
+    }
+    relayTopic = nextTopic;
+    relayPeers.clear();
+    remoteCursors.clear();
+    seenSyncTargets.clear();
+    relayPeers.set(myId, { color: myColor, lastSeen: Date.now() });
+    updateRelayOnlineCount();
+
+    if (mqttClient && mqttClient.connected) {
+      mqttClient.subscribe(relayTopic, () => {
+        publishRelay({ type: 'hello', id: myId, color: myColor });
+        publishRelay({ type: 'req_sync', id: myId });
+      });
+    }
+  }
+
+  function connectRelay() {
+    if (typeof window.mqtt === 'undefined') {
+      setConnectionStatus('disconnected', '无法加载云端联机组件');
+      return;
+    }
+    transportMode = 'relay';
+    clearTimeout(reconnectTimer);
+    if (ws) {
+      manualClose = true;
+      try {
+        ws.close();
+      } catch (_) {
+        // ignore
+      }
+      ws = null;
+    }
+
+    stopRelayTimers();
+    if (!myId) myId = generateLocalId();
+    if (!myColor) myColor = pickRandomColor();
+
+    if (mqttClient) {
+      try {
+        mqttClient.end(true);
+      } catch (_) {
+        // ignore
+      }
+      mqttClient = null;
+    }
+
+    setConnectionStatus('connecting', '正在连接云端联机...');
+    const clientId = 'psb_' + myId + '_' + Math.random().toString(16).slice(2, 6);
+    const client = window.mqtt.connect(RELAY_BROKER_URL, {
+      clientId,
+      clean: true,
+      reconnectPeriod: 3000,
+    });
+    mqttClient = client;
+
+    client.on('connect', () => {
+      if (mqttClient !== client) return;
+      setConnectionStatus('connected', '已连接 (云端联机)');
+      joinRelayTopic(currentRoom);
+
+      stopRelayTimers();
+      relayHelloTimer = setInterval(() => {
+        if (mqttClient && mqttClient.connected && relayTopic) {
+          publishRelay({ type: 'hello', id: myId, color: myColor });
+        }
+      }, 5000);
+      relayPruneTimer = setInterval(pruneRelayPeers, 5000);
+    });
+
+    client.on('message', (topic, messageBuf) => {
+      if (mqttClient !== client || topic !== relayTopic) return;
+      let msg;
+      try {
+        msg = JSON.parse(messageBuf.toString());
+      } catch (_) {
+        return;
+      }
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.id === myId) return;
+
+      const now = Date.now();
+      switch (msg.type) {
+        case 'hello':
+          if (msg.id) {
+            relayPeers.set(msg.id, { color: msg.color || '#ffffff', lastSeen: now });
+            updateRelayOnlineCount();
+          }
+          break;
+
+        case 'leave':
+          if (msg.id) {
+            relayPeers.delete(msg.id);
+            remoteCursors.delete(msg.id);
+            updateRelayOnlineCount();
+          }
+          break;
+
+        case 'draw':
+          applyStroke(
+            Number(msg.x0),
+            Number(msg.y0),
+            Number(msg.x),
+            Number(msg.y),
+            Number(msg.radius) || 3,
+            Number(msg.element) || EMPTY
+          );
+          break;
+
+        case 'cursor':
+          if (msg.id) {
+            const color = msg.color || (relayPeers.get(msg.id) && relayPeers.get(msg.id).color) || '#ffffff';
+            relayPeers.set(msg.id, { color, lastSeen: now });
+            remoteCursors.set(msg.id, {
+              color,
+              x: Number(msg.x) || 0,
+              y: Number(msg.y) || 0,
+              updatedAt: now,
+            });
+            updateRelayOnlineCount();
+          }
+          break;
+
+        case 'clear':
+          clearLocalGrid();
+          break;
+
+        case 'req_sync':
+          if (msg.id && hasGridContent()) {
+            const targetId = msg.id;
+            const requestTime = Date.now();
+            const delay = 50 + Math.floor(Math.random() * 200);
+            setTimeout(() => {
+              if (!mqttClient || !mqttClient.connected || !relayTopic) return;
+              const lastSync = seenSyncTargets.get(targetId) || 0;
+              if (lastSync >= requestTime) return;
+              seenSyncTargets.set(targetId, Date.now());
+              publishRelay({
+                type: 'sync',
+                id: myId,
+                targetId,
+                grid: encodeGrid(),
+              });
+            }, delay);
+          }
+          break;
+
+        case 'sync':
+          if (msg.targetId) {
+            seenSyncTargets.set(msg.targetId, Date.now());
+            if (msg.targetId === myId) {
+              decodeGrid(msg.grid);
+            }
+          }
+          break;
+      }
+    });
+
+    client.on('reconnect', () => {
+      if (mqttClient !== client) return;
+      setConnectionStatus('connecting', '云端联机重连中...');
+    });
+
+    client.on('offline', () => {
+      if (mqttClient !== client) return;
+      setConnectionStatus('disconnected', '云端联机已断开，正在重连...');
+    });
+
+    client.on('error', () => {
+      // mqtt.js handles reconnect automatically
+    });
+  }
+
   function connectWS() {
+    transportMode = 'ws';
     clearTimeout(reconnectTimer);
     if (ws) {
       manualClose = true;
@@ -919,17 +1203,24 @@
     }
 
     manualClose = false;
-    setConnectionStatus('connecting');
+    setConnectionStatus('connecting', '正在连接...');
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     const url = `${proto}${location.host}/?room=${encodeURIComponent(currentRoom)}`;
 
-    const socket = new WebSocket(url);
+    let socket;
+    try {
+      socket = new WebSocket(url);
+    } catch (_) {
+      connectRelay();
+      return;
+    }
     ws = socket;
 
     socket.addEventListener('open', () => {
       if (ws !== socket) return;
+      wsEverConnected = true;
       reconnectDelay = 600;
-      setConnectionStatus('connected');
+      setConnectionStatus('connected', '已连接');
     });
 
     socket.addEventListener('message', (event) => {
@@ -975,27 +1266,13 @@
             sendJson({
               type: 'sync_data',
               targetId: msg.targetId,
-              grid: uint8ToBase64(grid),
+              grid: encodeGrid(),
             });
           }
           break;
 
         case 'sync':
-          if (typeof msg.grid === 'string') {
-            try {
-              const incoming = base64ToUint8(msg.grid);
-              if (incoming.length === CELL_COUNT) {
-                grid.set(incoming);
-                for (let i = 0; i < CELL_COUNT; i++) {
-                  if (grid[i] === FIRE) life[i] = 20 + ((Math.random() * 18) | 0);
-                  else if (grid[i] === STEAM) life[i] = 45 + ((Math.random() * 45) | 0);
-                  else life[i] = 0;
-                }
-              }
-            } catch (_) {
-              // ignore malformed sync payload
-            }
-          }
+          decodeGrid(msg.grid);
           break;
 
         case 'draw':
@@ -1030,7 +1307,12 @@
       if (ws !== socket) return;
       ws = null;
       if (manualClose) return;
-      setConnectionStatus('disconnected');
+      if (!wsEverConnected && typeof window.mqtt !== 'undefined') {
+        showToast('已切换至云端联机模式');
+        connectRelay();
+        return;
+      }
+      setConnectionStatus('disconnected', '连接断开，正在重连...');
       reconnectTimer = setTimeout(() => {
         reconnectDelay = Math.min(reconnectDelay * 1.6, 8000);
         connectWS();
@@ -1038,7 +1320,7 @@
     });
 
     socket.addEventListener('error', () => {
-      // close event handles reconnect
+      // close event handles fallback/reconnect
     });
   }
 
@@ -1050,7 +1332,10 @@
   function switchRoom(nextRoomRaw) {
     const nextRoom = sanitizeRoom(nextRoomRaw);
     roomInput.value = nextRoom;
-    if (nextRoom === currentRoom && ws && ws.readyState === WebSocket.OPEN) {
+    const isConnected = transportMode === 'relay'
+      ? (mqttClient && mqttClient.connected)
+      : (ws && ws.readyState === WebSocket.OPEN);
+    if (nextRoom === currentRoom && isConnected) {
       showToast(`已在房间 ${nextRoom}`);
       return;
     }
@@ -1063,8 +1348,22 @@
     history.replaceState(null, '', newUrl.toString());
 
     showToast(`已切换到房间 ${currentRoom}`);
-    connectWS();
+    if (transportMode === 'relay') {
+      if (mqttClient && mqttClient.connected) {
+        joinRelayTopic(currentRoom);
+      } else {
+        connectRelay();
+      }
+    } else {
+      connectWS();
+    }
   }
+
+  window.addEventListener('beforeunload', () => {
+    if (transportMode === 'relay' && mqttClient && mqttClient.connected && relayTopic) {
+      publishRelay({ type: 'leave', id: myId });
+    }
+  });
 
   // Event bindings
   simCanvas.addEventListener('pointerdown', handlePointerDown);
@@ -1132,6 +1431,10 @@
   // Boot
   roomInput.value = currentRoom;
   buildElementButtons();
-  connectWS();
+  if (transportMode === 'relay') {
+    connectRelay();
+  } else {
+    connectWS();
+  }
   requestAnimationFrame(loop);
 })();
