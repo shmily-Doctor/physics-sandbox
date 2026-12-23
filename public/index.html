@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>多人物理沙盒</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="statusDot" title="未连接"></span>
+        <h1>多人物理沙盒</h1>
+      </div>
+
+      <div class="room-controls">
+        <div class="room-input-group">
+          <label for="roomInput" class="sr-only">房间号</label>
+          <input
+            id="roomInput"
+            type="text"
+            maxlength="24"
+            placeholder="房间名 (如 lobby)"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="switchRoomBtn" type="button" class="btn btn-secondary">切换房间</button>
+        </div>
+        <button id="copyLinkBtn" type="button" class="btn btn-secondary">复制房间链接</button>
+        <div class="online-badge" title="当前房间在线人数">
+          <span class="online-icon">●</span>
+          <span id="onlineCount">1</span>
+          <span class="online-label">在线</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="stage-wrap">
+      <div class="canvas-shell" id="canvasShell">
+        <canvas id="simCanvas" width="240" height="150"></canvas>
+        <canvas id="cursorCanvas"></canvas>
+      </div>
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    </main>
+
+    <footer class="toolbar">
+      <div class="elements" id="elementBar" role="group" aria-label="元素选择"></div>
+
+      <div class="tool-actions">
+        <label class="brush-control" for="brushSize">
+          <span>笔刷</span>
+          <input id="brushSize" type="range" min="1" max="12" value="4" />
+          <span id="brushValue" class="brush-value">4</span>
+        </label>
+
+        <button id="pauseBtn" type="button" class="btn btn-secondary">暂停</button>
+        <button id="clearBtn" type="button" class="btn btn-danger">清空画布</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
